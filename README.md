@@ -9,7 +9,11 @@ whether the rest of the project is worth doing.
 1. **Is the visual encoder the bottleneck?** `scripts/profile_pipeline.py` times
    decode, preprocess, transfer, encode and temporal head for one stream, with and
    without exact sliding-window reuse.
-2. **How much could approximate reuse save, and at what accuracy cost?**
+2. **What does reuse buy once streams are batched?** `scripts/profile_multistream.py`
+   measures GPU time per tick for 1 to 1024 concurrent streams with no caching, exact
+   reuse, and approximate reuse at several skip rates, and estimates how many streams
+   one GPU can serve in real time.
+3. **How much could approximate reuse save, and at what accuracy cost?**
    `scripts/oracle_study.py` simulates reuse policies on pre-extracted features and
    evaluates a trained temporal head on the result.
 
@@ -51,8 +55,13 @@ bash scripts/run_phase1.sh ucf101
 MANIFEST=data/my/manifest.csv bash scripts/run_phase1.sh my
 ```
 
-Results land in `results/<name>/`: `profile.json`, `oracle/oracle.csv`,
-`oracle/summary.json`, `oracle/oracle.png`. Send those back for the go / no-go call.
+Results land in `results/<name>/`: `profile.txt` (a dataset clip), `profile_1080p.txt`
+(a generated 1080p clip, for an honest decode cost), `multistream.txt`,
+`oracle/oracle.csv`, `oracle/summary.json`, `oracle/oracle.png`. Send those back for
+the go / no-go call.
+
+`scripts/get_ucf101.sh` uses `unrar` if it is installed. Otherwise it downloads the
+Ubuntu `unrar` package and unpacks it into `./tools` without sudo.
 
 `scripts/make_manifest.py` also has an `ssv2` format for Something-Something V2
 (download requires registration with Qualcomm). UCF101 is appearance-dominated, so it
@@ -76,7 +85,8 @@ about accuracy.
 
 ```
 reuse/      video decoding, frame encoder, ring-buffer cache, temporal head, timing
-scripts/    profile_pipeline, make_manifest, extract_features, train_head, oracle_study
+scripts/    profile_pipeline, profile_multistream, make_manifest, extract_features,
+            train_head, oracle_study
 ```
 
 ## Notes

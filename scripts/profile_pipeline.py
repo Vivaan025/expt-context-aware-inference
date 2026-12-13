@@ -22,19 +22,25 @@ from reuse.cache import RingFeatureCache
 from reuse.encoder import FrameEncoder
 from reuse.head import TemporalHead
 from reuse.timing import StageTimer, sync
-from reuse.video import iter_frames, resize_center_crop, write_video
+from reuse.video import iter_frames, resize_center_crop
 
 
-def synthetic_video(path, n=600, w=640, h=480):
+def synthetic_video(path, n=600, w=1920, h=1080):
+    """Smooth textured background with a moving block, written frame by frame."""
+    import cv2
     rng = np.random.default_rng(0)
-    bg = rng.integers(0, 255, (h, w, 3), dtype=np.uint8)
-    frames = []
+    bg = rng.integers(0, 255, (h // 16, w // 16, 3), dtype=np.uint8)
+    bg = cv2.resize(bg, (w, h), interpolation=cv2.INTER_CUBIC)
+    side = h // 5
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (w, h))
+    if not vw.isOpened():
+        raise IOError(f"cannot open video writer: {path}")
     for i in range(n):
         f = bg.copy()
-        x = (5 * i) % (w - 80)
-        f[200:280, x:x + 80] = (0, 0, 255)
-        frames.append(f)
-    write_video(path, frames, 30)
+        x = (w // 120 * i) % (w - side)
+        f[h // 3:h // 3 + side, x:x + side] = (0, 0, 255)
+        vw.write(f)
+    vw.release()
 
 
 def run_stream(mode, video, enc, head, window, hop, target_fps, max_windows, device):
@@ -107,6 +113,7 @@ def encoder_sweep(enc, device, batches, seconds=2.0):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", help="video file; omit to use a generated clip")
+    ap.add_argument("--resolution", default="1920x1080", help="WxH of the generated clip")
     ap.add_argument("--window", type=int, default=8)
     ap.add_argument("--hop", type=int, default=4)
     ap.add_argument("--fps", type=float, help="subsample the source to this rate")
@@ -123,8 +130,10 @@ def main():
     if not video:
         tmp = tempfile.TemporaryDirectory()
         video = str(Path(tmp.name) / "synthetic.mp4")
-        synthetic_video(video)
-        print("no --video given: profiling a generated 640x480 clip (decode cost is not realistic)")
+        w, h = (int(v) for v in a.resolution.lower().split("x"))
+        synthetic_video(video, a.window + a.hop * (a.max_windows + 8), w, h)
+        print(f"no --video given: profiling a generated {w}x{h} MPEG-4 clip, decoded on the CPU. "
+              "Real camera streams (H.264/H.265) cost a similar order of magnitude, not the same.")
 
     enc = FrameEncoder(a.model, a.device, fp16=not a.no_fp16)
     head = TemporalHead(enc.dim, 101, a.window).to(a.device).eval()
@@ -132,7 +141,7 @@ def main():
 
     report = {"device": torch.cuda.get_device_name(0) if a.device == "cuda" else "cpu",
               "torch": torch.__version__, "model": a.model, "fp16": not a.no_fp16,
-              "window": a.window, "hop": a.hop, "video": a.video or "synthetic", "streams": []}
+              "window": a.window, "hop": a.hop, "video": a.video or f"synthetic {a.resolution}", "streams": []}
     print(f"\n{report['device']}  torch {report['torch']}  window {a.window} hop {a.hop}")
     print(f"{'mode':6s} {'decode':>8s} {'preproc':>8s} {'transfer':>8s} {'encode':>8s} {'head':>8s} "
           f"{'total ms':>9s} {'frames/s':>9s} {'peak MB':>8s}")

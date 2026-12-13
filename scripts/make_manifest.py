@@ -66,7 +66,7 @@ def main():
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(a.out, index=False)
     print(f"{len(df)} videos, {df['label'].nunique()} classes, "
-          f"{dict(df['split'].value_counts())}, {missing} files missing -> {a.out}")
+          f"{df['split'].value_counts().to_dict()}, {missing} files missing -> {a.out}")
 
 
 if __name__ == "__main__":

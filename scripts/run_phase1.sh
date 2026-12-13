@@ -5,7 +5,7 @@
 #   MANIFEST=path/to/manifest.csv bash scripts/run_phase1.sh custom
 set -euo pipefail
 NAME=${1:-toy}
-WORKERS=${WORKERS:-16}
+WORKERS=${WORKERS:-$(( $(nproc) > 16 ? 16 : $(nproc) ))}
 FPS=${FPS:-8}
 EPOCHS=${EPOCHS:-40}
 BS=${BS:-256}
@@ -29,6 +29,9 @@ esac
 
 SAMPLE=$(python -c "import pandas as pd,sys; print(pd.read_csv(sys.argv[1]).path[0])" "$MANIFEST")
 python scripts/profile_pipeline.py --video "$SAMPLE" --out "$RES/profile.json" | tee "$RES/profile.txt"
+python scripts/profile_pipeline.py --resolution 1920x1080 --max-windows 60 --sweep \
+  --out "$RES/profile_1080p.json" | tee "$RES/profile_1080p.txt"
+python scripts/profile_multistream.py --out "$RES/multistream.json" | tee "$RES/multistream.txt"
 
 for SPLIT in train test; do
   [ -f "$OUT/feats_$SPLIT.pt" ] || python scripts/extract_features.py --manifest "$MANIFEST" \
