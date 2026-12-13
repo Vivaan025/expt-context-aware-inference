@@ -51,7 +51,11 @@ bash scripts/run_phase1.sh toy
 bash scripts/get_ucf101.sh
 bash scripts/run_phase1.sh ucf101
 
-# 3. Any other dataset: write a manifest CSV with columns path,label,split
+# 3. THUMOS14, untrimmed (downloads only the ~200 annotated validation videos)
+bash scripts/get_thumos14.sh
+bash scripts/run_phase1.sh thumos14
+
+# 4. Any other dataset: write a manifest CSV with columns path,label,split
 MANIFEST=data/my/manifest.csv bash scripts/run_phase1.sh my
 ```
 
@@ -67,6 +71,21 @@ Ubuntu `unrar` package and unpacks it into `./tools` without sudo.
 (download requires registration with Qualcomm). UCF101 is appearance-dominated, so it
 will flatter reuse; treat it as a first reading and repeat on Something-Something V2
 before trusting the result.
+
+## Untrimmed data
+
+UCF101 clips are trimmed: every frame is action, and almost any frame identifies the
+class, so it cannot show whether choosing *which* frames to recompute matters. THUMOS14
+videos are minutes long with actions in a minority of the time. For these, each window
+is labelled by its newest frame (background or one of 20 actions), the head is scored
+by mAP over the action classes, and the oracle reports `recompute_bg` and
+`recompute_action`: the share of background and of action frames a policy recomputed.
+A content-aware policy earns its keep only if it spends clearly less on background
+than on action and matches the uniform control's mAP at a lower total budget.
+
+Only the validation set is used (its videos need no password), split 75/25 by video.
+This is not the standard THUMOS14 protocol, so the numbers are not comparable with
+published ones; they are for comparing policies with each other.
 
 ## Reading the oracle output
 
@@ -85,8 +104,8 @@ about accuracy.
 
 ```
 reuse/      video decoding, frame encoder, ring-buffer cache, temporal head, timing
-scripts/    profile_pipeline, profile_multistream, make_manifest, extract_features,
-            train_head, oracle_study
+scripts/    profile_pipeline, profile_multistream, profile_decode, make_manifest,
+            extract_features, train_head, oracle_study, get_ucf101, get_thumos14
 ```
 
 ## Notes

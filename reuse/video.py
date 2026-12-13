@@ -23,13 +23,16 @@ def make_thumb(rgb, size=56):
     return cv2.resize(gray, (size, size), interpolation=cv2.INTER_AREA)
 
 
-def iter_frames(path, target_fps=None, max_frames=None):
-    """Yield BGR frames, subsampled to roughly `target_fps` (None keeps every frame)."""
+def iter_frames(path, target_fps=None, max_frames=None, with_time=False):
+    """Yield BGR frames, subsampled to roughly `target_fps` (None keeps every frame).
+
+    With `with_time`, yields (frame, seconds from the start of the video)."""
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise IOError(f"cannot open video: {path}")
     src_fps = cap.get(cv2.CAP_PROP_FPS)
-    if not target_fps or not src_fps or src_fps != src_fps:
+    fps_ok = bool(src_fps) and src_fps == src_fps
+    if not target_fps or not fps_ok:
         step = 1
     else:
         step = max(1, round(src_fps / target_fps))
@@ -40,7 +43,7 @@ def iter_frames(path, target_fps=None, max_frames=None):
                 ok, frame = cap.read()
                 if not ok:
                     break
-                yield frame
+                yield (frame, i / src_fps if fps_ok else float(n)) if with_time else frame
                 n += 1
                 if max_frames and n >= max_frames:
                     break

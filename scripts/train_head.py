@@ -6,19 +6,46 @@ import torch.nn.functional as F
 
 import _path  # noqa: F401
 from reuse.head import TemporalHead, save_head
-from reuse.windows import eval_windows, random_windows
+from reuse.windows import eval_windows, random_windows, window_targets
+
+
+def mean_ap(scores, target):
+    """Mean average precision over the action classes (class 0, background, is excluded)."""
+    aps = []
+    for c in range(1, scores.shape[1]):
+        pos = target == c
+        if not pos.any():
+            continue
+        hits = pos[scores[:, c].argsort(descending=True)].float()
+        prec = hits.cumsum(0) / torch.arange(1, len(hits) + 1, device=hits.device)
+        aps.append(((prec * hits).sum() / hits.sum()).item())
+    return sum(aps) / max(len(aps), 1)
 
 
 @torch.inference_mode()
-def evaluate(head, feats, idx, vid, labels, bs=4096):
-    """Returns (window accuracy, video accuracy from mean logits, logits)."""
+def evaluate(head, feats, idx, target, vid=None, video_labels=None, untrimmed=False, bs=4096):
+    """Returns (metrics in percent, logits). Windows with target -1 are ignored.
+
+    Trimmed data: window_acc and video_acc (mean logits per video).
+    Untrimmed data: window_acc, action_acc (non-background windows) and mAP over action classes."""
     logits = torch.cat([head(feats[idx[i:i + bs]]) for i in range(0, len(idx), bs)])
-    win_acc = (logits.argmax(1) == labels[vid]).float().mean().item()
-    agg = torch.zeros(len(labels), logits.shape[1], device=logits.device).index_add_(0, vid, logits)
-    seen = torch.zeros(len(labels), dtype=torch.bool, device=logits.device)
-    seen[vid] = True
-    vid_acc = (agg.argmax(1) == labels)[seen].float().mean().item()
-    return win_acc, vid_acc, logits
+    keep = target >= 0
+    pred = logits.argmax(1)
+    m = {"window_acc": 100 * (pred[keep] == target[keep]).float().mean().item()}
+    if untrimmed:
+        act = target > 0
+        m["action_acc"] = 100 * (pred[act] == target[act]).float().mean().item()
+        m["mAP"] = 100 * mean_ap(logits[keep].float().softmax(1), target[keep])
+    elif vid is not None:
+        agg = torch.zeros(len(video_labels), logits.shape[1], device=logits.device).index_add_(0, vid, logits)
+        seen = torch.zeros(len(video_labels), dtype=torch.bool, device=logits.device)
+        seen[vid] = True
+        m["video_acc"] = 100 * (agg.argmax(1) == video_labels)[seen].float().mean().item()
+    return m, logits
+
+
+def primary_metric(untrimmed):
+    return "mAP" if untrimmed else "window_acc"
 
 
 def main():
@@ -39,7 +66,8 @@ def main():
     dev = a.device
 
     d = torch.load(a.features, weights_only=False)
-    feats, labels = d["feats"].float().to(dev), d["labels"].to(dev)
+    untrimmed = "frame_labels" in d
+    feats = d["feats"].float().to(dev)
     head = TemporalHead(feats.shape[1], len(d["classes"]), a.window, pool=a.pool).to(dev)
     opt = torch.optim.AdamW(head.parameters(), lr=a.lr, weight_decay=0.05)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.epochs)
@@ -48,18 +76,28 @@ def main():
     if a.val_features:
         v = torch.load(a.val_features, weights_only=False)
         vi, vv = eval_windows(v["offsets"], a.window, a.hop)
-        val = (v["feats"].float().to(dev), vi.to(dev), vv.to(dev), v["labels"].to(dev))
+        val = dict(feats=v["feats"].float().to(dev), idx=vi.to(dev), target=window_targets(v, vi, vv).to(dev),
+                   vid=vv.to(dev), video_labels=v["labels"].to(dev), untrimmed=untrimmed)
+
+    if untrimmed:      # every window of every video, each epoch (dense labels, few long videos)
+        all_idx, all_vid = eval_windows(d["offsets"], a.window, max(1, a.hop // 2))
+        all_tgt = window_targets(d, all_idx, all_vid)
+        all_idx, all_tgt = all_idx[all_tgt >= 0], all_tgt[all_tgt >= 0]
+        print(f"{len(all_idx)} training windows, {100 * (all_tgt == 0).float().mean():.0f}% background")
 
     g = torch.Generator().manual_seed(a.seed)
     for ep in range(a.epochs):
         head.train()
-        idx, vid = random_windows(d["offsets"], a.window, g)
+        if untrimmed:
+            idx, tgt = all_idx, all_tgt
+        else:
+            idx, vid = random_windows(d["offsets"], a.window, g)
+            tgt = window_targets(d, idx, vid)
         perm = torch.randperm(len(idx), generator=g)
-        idx, vid = idx[perm].to(dev), vid[perm].to(dev)
+        idx, tgt = idx[perm].to(dev), tgt[perm].to(dev)
         tot = 0.0
         for i in range(0, len(idx), a.bs):
-            loss = F.cross_entropy(head(feats[idx[i:i + a.bs]]), labels[vid[i:i + a.bs]],
-                                   label_smoothing=0.1)
+            loss = F.cross_entropy(head(feats[idx[i:i + a.bs]]), tgt[i:i + a.bs], label_smoothing=0.1)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -68,8 +106,8 @@ def main():
         msg = f"epoch {ep + 1:3d}  loss {tot / len(idx):.4f}"
         if val is not None and ((ep + 1) % 5 == 0 or ep + 1 == a.epochs):
             head.eval()
-            w, vacc, _ = evaluate(head, *val)
-            msg += f"  val window acc {100 * w:.2f}  video acc {100 * vacc:.2f}"
+            m, _ = evaluate(head, **val)
+            msg += "  val " + "  ".join(f"{k} {x:.2f}" for k, x in m.items())
         print(msg)
 
     save_head(head.eval(), a.out, classes=d["classes"], hop=a.hop, meta=d["meta"])

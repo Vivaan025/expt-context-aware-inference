@@ -32,3 +32,11 @@ def random_windows(offsets, window, generator=None):
     start = (torch.rand(len(n), generator=generator) * span).long()
     rel = torch.minimum(start[:, None] + torch.arange(window)[None], (n - 1)[:, None])
     return a[:, None] + rel, vid
+
+
+def window_targets(d, idx, vid):
+    """Label of each window. Trimmed data: the video's label. Untrimmed data: the label of
+    the window's newest frame (0 = background, -1 = ambiguous, to be ignored)."""
+    if "frame_labels" in d:
+        return d["frame_labels"].long()[idx[:, -1].cpu()]
+    return d["labels"][vid.cpu()]

@@ -12,7 +12,11 @@ Policies
            very feature it is trying to avoid computing, so it is an upper bound)
 
 `recompute_frac` is relative to exact sliding-window reuse (baseline 2), where each
-frame is encoded exactly once. 1.0 means no extra saving."""
+frame is encoded exactly once. 1.0 means no extra saving.
+
+Untrimmed datasets (features extracted with --segments) are scored by mAP over action
+classes, and each row also reports how much of the recompute budget went to background
+frames (recompute_bg) versus action frames (recompute_action)."""
 import argparse
 import json
 from pathlib import Path
@@ -27,8 +31,8 @@ import torch.nn.functional as F
 
 import _path  # noqa: F401
 from reuse.head import load_head
-from reuse.windows import eval_windows
-from train_head import evaluate
+from reuse.windows import eval_windows, window_targets
+from train_head import evaluate, primary_metric
 
 UNIFORM_K = [2, 3, 4, 6, 8]
 PIXEL_DELTA = [0.5, 1, 2, 3, 4, 6, 8, 12, 16]          # mean abs difference, 0-255 scale
@@ -60,8 +64,8 @@ def build_src(policy, param, feats_n, thumbs, offsets, max_age):
             t = np.arange(n)
             src = t - t % param
         elif policy == "feature":
-            sim = feats_n[a:b] @ feats_n[a:b].T
-            src = simulate(n, lambda t, r: sim[t, r] >= param, max_age)
+            f = feats_n[a:b]
+            src = simulate(n, lambda t, r: f[t] @ f[r] >= param, max_age)
         else:
             th = thumbs[a:b].astype(np.int16)
             src = simulate(n, lambda t, r: np.abs(th[t] - th[r]).mean() <= param, max_age)
@@ -69,7 +73,7 @@ def build_src(policy, param, feats_n, thumbs, offsets, max_age):
     return out
 
 
-def patch_change_fraction(thumbs, offsets, delta, grid=14, max_videos=500, seed=0):
+def patch_change_fraction(thumbs, offsets, delta, grid=14, max_videos=500, max_frames=512, seed=0):
     """Fraction of ViT patches whose pixels moved by more than `delta` since that patch
     was last refreshed. This is the headroom for token-level reuse (Phase 2)."""
     vids = np.arange(len(offsets) - 1)
@@ -78,6 +82,7 @@ def patch_change_fraction(thumbs, offsets, delta, grid=14, max_videos=500, seed=
     changed = total = 0
     for v in vids:
         a, b = int(offsets[v]), int(offsets[v + 1])
+        b = min(b, a + max_frames)
         if b - a < 2:
             continue
         th = thumbs[a:b].astype(np.float32)
@@ -108,15 +113,19 @@ def main():
     head, ck = load_head(a.head, dev)
     window = ck["cfg"]["window"]
     feats = d["feats"].float().to(dev)
-    labels = d["labels"].to(dev)
+    untrimmed = "frame_labels" in d
+    key = primary_metric(untrimmed)
     offsets = d["offsets"].numpy()
     thumbs = d["thumbs"].numpy()
     feats_n = F.normalize(feats, dim=-1)
     feats_n_np = feats_n.cpu().numpy()
     idx, vid = eval_windows(offsets, window, a.hop)
-    idx, vid = idx.to(dev), vid.to(dev)
+    ev = dict(target=window_targets(d, idx, vid).to(dev), vid=vid.to(dev),
+              video_labels=d["labels"].to(dev), untrimmed=untrimmed)
+    idx = idx.to(dev)
+    frame_labels = d["frame_labels"].to(dev) if untrimmed else None
 
-    _, _, clean_logits = evaluate(head, feats, idx, vid, labels)
+    _, clean_logits = evaluate(head, feats, idx, **ev)
     clean_pred = clean_logits.argmax(1)
 
     runs = [("none", 1)] + [("uniform", k) for k in UNIFORM_K] \
@@ -127,14 +136,16 @@ def main():
             src = torch.arange(len(feats), device=dev)
         else:
             src = torch.from_numpy(build_src(policy, param, feats_n_np, thumbs, offsets, a.max_age)).to(dev)
-        w, v, logits = evaluate(head, feats[src], idx, vid, labels)
-        rows.append({
-            "policy": policy, "param": param,
-            "recompute_frac": (src == torch.arange(len(src), device=dev)).float().mean().item(),
-            "window_acc": 100 * w, "video_acc": 100 * v,
-            "agree_with_clean": 100 * (logits.argmax(1) == clean_pred).float().mean().item(),
-            "mean_cos_to_true": (feats_n * feats_n[src]).sum(-1).mean().item(),
-        })
+        m, logits = evaluate(head, feats[src], idx, **ev)
+        fresh = (src == torch.arange(len(src), device=dev)).float()
+        row = {"policy": policy, "param": param, "recompute_frac": fresh.mean().item()}
+        if untrimmed:       # does the policy spend less on background than on action?
+            row["recompute_bg"] = fresh[frame_labels == 0].mean().item()
+            row["recompute_action"] = fresh[frame_labels > 0].mean().item()
+        row.update(m)
+        row["agree_with_clean"] = 100 * (logits.argmax(1) == clean_pred).float().mean().item()
+        row["mean_cos_to_true"] = (feats_n * feats_n[src]).sum(-1).mean().item()
+        rows.append(row)
         print("  ".join(f"{k}={x:.4g}" if isinstance(x, float) else f"{k}={x}" for k, x in rows[-1].items()))
     df = pd.DataFrame(rows)
 
@@ -142,26 +153,26 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     df.to_csv(out / "oracle.csv", index=False)
 
-    base = df.loc[df.policy == "none", "window_acc"].item()
-    summary = {"clean_window_acc": base, "clean_video_acc": df.loc[df.policy == "none", "video_acc"].item(),
+    base = df.loc[df.policy == "none", key].item()
+    summary = {"metric": key, "clean": df[df.policy == "none"].iloc[0].drop(["policy", "param"]).to_dict(),
                "window": window, "hop": a.hop, "max_age": a.max_age, "max_drop": a.max_drop,
                "n_videos": len(offsets) - 1, "n_frames": int(offsets[-1]), "best": {}}
-    print(f"\nclean window accuracy {base:.2f}  (chance {100 / ck['cfg']['n_classes']:.2f})")
-    if base < 2 * 100 / ck["cfg"]["n_classes"]:
+    print(f"\nclean {key} {base:.2f}  (chance accuracy {100 / ck['cfg']['n_classes']:.2f})")
+    if not untrimmed and base < 2 * 100 / ck["cfg"]["n_classes"]:
         print("WARNING: the head is close to chance on clean features, so the accuracy "
               "comparison below says nothing about reuse. Train a better head first.")
     print(f"cheapest setting per policy within {a.max_drop} points of clean:")
     for policy in ("uniform", "pixel", "feature"):
-        ok = df[(df.policy == policy) & (df.window_acc >= base - a.max_drop)]
+        ok = df[(df.policy == policy) & (df[key] >= base - a.max_drop)]
         if ok.empty:
             print(f"  {policy:8s} none qualifies")
             summary["best"][policy] = None
             continue
         r = ok.sort_values("recompute_frac").iloc[0]
         summary["best"][policy] = {"param": float(r.param), "recompute_frac": float(r.recompute_frac),
-                                   "saving_x": float(1 / r.recompute_frac), "window_acc": float(r.window_acc)}
+                                   "saving_x": float(1 / r.recompute_frac), key: float(r[key])}
         print(f"  {policy:8s} param={r.param:<6g} recompute {100 * r.recompute_frac:5.1f}% "
-              f"-> {1 / r.recompute_frac:4.2f}x fewer encoder calls, acc {r.window_acc:.2f}")
+              f"-> {1 / r.recompute_frac:4.2f}x fewer encoder calls, {key} {r[key]:.2f}")
 
     print("\ntoken-level headroom (fraction of patches that changed since last refreshed):")
     summary["patch_change_frac"] = {}
@@ -174,11 +185,11 @@ def main():
     fig, ax = plt.subplots(figsize=(6.5, 4.5))
     for policy, style in (("uniform", "s--"), ("pixel", "o-"), ("feature", "^-")):
         s = df[df.policy == policy].sort_values("recompute_frac")
-        ax.plot(100 * s.recompute_frac, s.window_acc, style, label=policy)
+        ax.plot(100 * s.recompute_frac, s[key], style, label=policy)
     ax.axhline(base, color="gray", lw=1, ls=":", label="no reuse")
     ax.set_xlabel("frames recomputed (%)")
-    ax.set_ylabel("window accuracy (%)")
-    ax.set_title("Accuracy vs encoder work under frame-level reuse")
+    ax.set_ylabel(f"{key} (%)")
+    ax.set_title(f"{key} vs encoder work under frame-level reuse")
     ax.legend()
     ax.grid(alpha=0.3)
     fig.tight_layout()
